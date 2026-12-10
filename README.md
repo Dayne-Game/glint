@@ -29,18 +29,40 @@ with a simple editor for the edits you make while reviewing.
 - Reloads files and git state automatically when the window regains focus.
 
 **Languages**: syntect's built-in grammars (PHP, JavaScript, HTML, CSS, JSON, SQL, Markdown, YAML,
-Python, Rust, Go and more) plus bundled **Vue single-file components, TypeScript/TSX, SCSS and Sass**
-(see `assets/syntaxes/`). Inside `.vue` files, `<script lang="ts">` and `<style lang="scss">` blocks
+Python, Rust, Go and more) plus bundled **Vue single-file components, TypeScript/TSX, SCSS, Sass and
+Laravel Blade** (see `assets/syntaxes/`). Blade covers `{{ }}`, `{!! !!}`, `{{-- --}}`, `@php`,
+`@verbatim` and the standard directives; only known directives are highlighted, so Vue/Alpine
+`@click` and email addresses are left alone. Inside `.vue` files, `<script lang="ts">` and `<style lang="scss">` blocks
 are highlighted with the right grammar. Diffs and blame highlight the whole file first and then show
 individual lines, so a changed line inside `<script>` or `<?php … ?>` is coloured correctly even out
 of context. The editor highlights incrementally: a keystroke in a 1,500-line Vue file takes about 7 ms.
 
-**Files and search**: there's no background indexer. The file list is `git ls-files` (tracked plus
-untracked, minus anything gitignored, so `vendor/` and `node_modules/` are skipped). It's loaded when
-a folder opens and refreshed on `F5` or when the window regains focus. Quick open fuzzy-matches that
-in-memory list. Repository search runs `git grep` on demand. There's no symbol index, so there's no
+**Files and search**: there's no persistent index to build or keep in sync. The file list is
+`git ls-files` (tracked plus untracked, minus anything gitignored, so `vendor/` and `node_modules/`
+are skipped). It's loaded on a background thread when a folder opens, so the window appears
+immediately and the file tree and quick open become usable before `git status` finishes. It's
+refreshed on `F5` or when the window regains focus. Quick open fuzzy-matches that in-memory list.
+Repository search runs `git grep` in the background. There's no symbol index, so there's no
 go-to-definition. Folders that aren't git repos are walked directly, skipping `node_modules`,
 `target`, `dist`, `build` and dotfiles.
+
+On first open, Glint refreshes git's stat cache in the background. A fresh clone or a repo touched by
+another tool can otherwise make every `git status` slow; this brought VS Code's from 1.4 s to 74 ms.
+
+### Performance
+
+`glint --bench [FOLDER]` times the indexing steps on any repo. Release build, Linux, warm disk cache:
+
+| Repo | Files | List files | Quick open (per keystroke) | `git status` | Full refresh | `git grep` |
+|---|---|---|---|---|---|---|
+| koel (Laravel + Vue), plus 165k ignored vendor/node_modules files | 3,224 | 8 ms | 0.1 ms | 10 ms | 22 ms | 26–33 ms |
+| laravel/framework | 3,537 | 9 ms | 0.1 ms | 11 ms | 24 ms | 36–54 ms |
+| VS Code | 22,448 | 66 ms | 0.4 ms | 73 ms | 155 ms | 0.25–0.31 s |
+| Linux kernel | 97,399 | 138 ms | 0.9 ms | 210 ms | 398 ms | 0.7–0.84 s |
+
+The full refresh runs on a background thread, so the UI never waits for it. Typing in a 9,000-line C
+file takes about 13 ms per frame, of which 7 ms is re-highlighting. Files over 256 KB open without
+highlighting.
 
 Glint runs your installed `git` instead of linking libgit2. Diffs, rename detection,
 `.gitattributes`, hooks and config therefore behave exactly as they do in your terminal.
@@ -75,6 +97,7 @@ Requires `git` on your `PATH`.
 cargo install --path .
 glint            # opens the repo you're in, or shows a folder picker
 glint ~/code/my-repo
+glint --bench ~/code/my-repo   # time file listing, quick open, git status, grep, highlighting
 ```
 
 On Linux you need the usual windowing dev packages to build:

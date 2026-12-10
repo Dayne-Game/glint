@@ -241,7 +241,11 @@ impl EditorTab {
         let dark = theme.is_dark();
         let highlighter = &mut self.highlighter;
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| {
-            let mut job = highlighter.job(buf.as_str(), &lang, font, dark, ui.visuals().text_color());
+            let (mut job, done) = highlighter.job(buf.as_str(), &lang, font, dark, ui.visuals().text_color());
+            if !done {
+                // Large file still being highlighted progressively.
+                ui.ctx().request_repaint();
+            }
             job.wrap.max_width = f32::INFINITY;
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
@@ -369,4 +373,64 @@ fn text_edit(
         .lock_focus(true)
         .layouter(layouter)
         .show(ui)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Headless typing benchmark: `cargo test --release typing_in_large_file -- --ignored --nocapture`
+    /// Set GLINT_TYPING_FILE to use a real file.
+    #[test]
+    #[ignore]
+    fn typing_in_large_file() {
+        let text = std::env::var("GLINT_TYPING_FILE")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| {
+                (0..9000)
+                    .map(|i| format!("    if (ioc->value_{i} > {i}) {{ rc = do_work(ioc, \"text {i}\"); }} // note\n"))
+                    .collect()
+            });
+        let lines = text.lines().count();
+        let mut tab = EditorTab::new("/tmp/x.c".into(), "x.c".into(), text, None);
+        let ctx = egui::Context::default();
+        let font = FontId::monospace(13.0);
+        let pal = Palette::new(true);
+        let mut frame = |events: Vec<egui::Event>, tab: &mut EditorTab| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let t = Instant::now();
+            let _ = ctx.run_ui(input, |ui| {
+                let theme = CodeTheme::from_style(ui.style()).with_font_id(font.clone());
+                tab.ui(ui, &font, &theme, &pal);
+            });
+            t.elapsed()
+        };
+        // Open the file: run frames until progressive highlighting is done.
+        let mut open_frames = Vec::new();
+        for _ in 0..200 {
+            open_frames.push(frame(vec![], &mut tab));
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        ctx.memory_mut(|m| m.request_focus(tab.edit_id()));
+        frame(vec![], &mut tab);
+        // Type 30 characters at the top of the file.
+        let mut typing = Vec::new();
+        for c in "let answer = compute(42); // x".chars() {
+            typing.push(frame(vec![egui::Event::Text(c.to_string())], &mut tab));
+        }
+        typing.sort();
+        let max_open = open_frames.iter().max().copied().unwrap_or(Duration::ZERO);
+        eprintln!("{lines} lines: first frame {:?}, {} frames to finish highlighting (slowest {:?})",
+            open_frames[0], open_frames.len(), max_open);
+        eprintln!("typing: median frame {:?}, slowest {:?}", typing[typing.len() / 2], typing[typing.len() - 1]);
+        assert!(tab.dirty, "typed text should have reached the editor");
+    }
 }

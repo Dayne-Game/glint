@@ -49,6 +49,7 @@ pub struct DiffTab {
     hl_key: Option<(bool, u32)>,
     old_hl: Vec<LayoutJob>,
     new_hl: Vec<LayoutJob>,
+    pending_hl: Option<std::sync::mpsc::Receiver<Vec<Vec<LayoutJob>>>>,
 }
 
 /// Files larger than this are highlighted line by line instead of as a whole.
@@ -92,6 +93,7 @@ impl DiffTab {
             hl_key: None,
             old_hl: Vec::new(),
             new_hl: Vec::new(),
+            pending_hl: None,
         };
         t.set_result(result);
         t
@@ -128,20 +130,43 @@ impl DiffTab {
         self.old_src = old.and_then(prep);
         self.new_src = new.and_then(prep);
         self.hl_key = None;
+        self.pending_hl = None;
     }
 
-    fn ensure_highlighted(&mut self, theme: &CodeTheme, font: &FontId) {
+    fn ensure_highlighted(&mut self, ctx: &egui::Context, theme: &CodeTheme, font: &FontId) {
+        if let Some(rx) = &self.pending_hl {
+            if let Ok(mut v) = rx.try_recv() {
+                self.new_hl = v.pop().unwrap_or_default();
+                self.old_hl = v.pop().unwrap_or_default();
+                self.pending_hl = None;
+            }
+        }
         let key = (theme.is_dark(), font.size.to_bits());
-        if self.hl_key == Some(key) {
+        if self.hl_key == Some(key) || self.lang.is_empty() {
             return;
         }
         self.hl_key = Some(key);
-        let run = |src: &Option<String>| match src {
-            Some(s) if !self.lang.is_empty() => syntax::Highlighter::lines(s, &self.lang, font, theme.is_dark()),
-            _ => Vec::new(),
-        };
-        self.old_hl = run(&self.old_src);
-        self.new_hl = run(&self.new_src);
+        self.old_hl.clear();
+        self.new_hl.clear();
+        let lines = |s: &Option<String>| s.as_deref().map(syntax::line_count).unwrap_or(0);
+        if lines(&self.old_src) + lines(&self.new_src) > 2 * syntax::SYNC_LINE_LIMIT {
+            // Big file: per-line highlighting until the full-context result arrives.
+            self.pending_hl = Some(syntax::spawn_lines(
+                ctx,
+                vec![self.old_src.clone(), self.new_src.clone()],
+                self.lang.clone(),
+                font.clone(),
+                theme.is_dark(),
+            ));
+        } else {
+            let run = |src: &Option<String>| {
+                src.as_deref()
+                    .map(|s| syntax::Highlighter::lines(s, &self.lang, font, theme.is_dark()))
+                    .unwrap_or_default()
+            };
+            self.old_hl = run(&self.old_src);
+            self.new_hl = run(&self.new_src);
+        }
     }
 
     /// The context-highlighted job for a diff line, if available and still matching.
@@ -351,7 +376,7 @@ impl DiffTab {
         }
 
         // --- body -------------------------------------------------------------
-        self.ensure_highlighted(theme, font);
+        self.ensure_highlighted(&ctx, theme, font);
         let char_w = ctx.fonts_mut(|f| f.glyph_width(font, '0'));
         let max_no = self
             .diff

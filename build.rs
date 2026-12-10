@@ -11,6 +11,7 @@ const EXTRA: &[&str] = &[
     "SCSS.sublime-syntax",
     "Sass.sublime-syntax",
     "Vue.sublime-syntax",
+    "Blade.sublime-syntax",
 ];
 
 fn main() {

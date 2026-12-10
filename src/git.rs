@@ -275,8 +275,25 @@ impl Repo {
     }
 
     pub fn status(&self) -> GitResult<Vec<StatusEntry>> {
+        let started = std::time::Instant::now();
         let out = self.git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        // Glint runs git with optional locks off so it never blocks your own git commands, but
+        // that also stops `git status` from saving its refreshed stat cache. When the cache is
+        // stale, every status re-reads file contents (1.4 s instead of 70 ms on large repos).
+        // Refresh the cache explicitly in that case; it only takes the index lock briefly.
+        if started.elapsed() > std::time::Duration::from_millis(150) {
+            self.refresh_index();
+        }
         Ok(parse_status(&out))
+    }
+
+    /// `git update-index --refresh`: update cached stat info so later status calls are fast.
+    pub fn refresh_index(&self) {
+        let _ = self
+            .command()
+            .env_remove("GIT_OPTIONAL_LOCKS")
+            .args(["update-index", "-q", "--refresh"])
+            .output();
     }
 
     /// Tracked + untracked (non-ignored) files, relative to the repo root.

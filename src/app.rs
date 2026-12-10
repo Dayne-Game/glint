@@ -12,6 +12,7 @@ use egui_extras::syntax_highlighting::CodeTheme;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 const LOG_LIMIT: usize = 1000;
 
@@ -75,13 +76,13 @@ impl Tab {
 }
 
 #[derive(Default)]
-struct TreeNode {
+pub(crate) struct TreeNode {
     dirs: BTreeMap<String, TreeNode>,
     files: Vec<(String, String)>,
 }
 
 impl TreeNode {
-    fn build(paths: &[String]) -> TreeNode {
+    pub(crate) fn build(paths: &[String]) -> TreeNode {
         let mut root = TreeNode::default();
         for p in paths {
             let mut node = &mut root;
@@ -114,25 +115,51 @@ enum Confirm {
     Quit,
 }
 
-/// Fuzzy-match results, recomputed only when the query or the file list changes.
+/// Fuzzy matching for quick open and the file filter.
+///
+/// Paths are lowercased once per file list. Results are cached per query, and when the
+/// query grows (the user typed another character) only the previous matches are re-scored.
 #[derive(Default)]
-struct FuzzyCache {
-    key: Option<(String, u64)>,
+pub(crate) struct FuzzyCache {
+    generation: Option<u64>,
+    lower: Vec<String>,
+    name_start: Vec<usize>,
+    last_query: Option<String>,
+    candidates: Vec<usize>,
     hits: Vec<String>,
 }
 
 impl FuzzyCache {
-    fn get(&mut self, files: &[String], generation: u64, query: &str, limit: usize) -> &[String] {
-        let key = (query.to_string(), generation);
-        if self.key.as_ref() != Some(&key) {
-            let mut hits: Vec<(i64, &String)> = files
-                .iter()
-                .filter_map(|f| util::fuzzy_score(f, query).map(|s| (s, f)))
-                .collect();
-            hits.sort_by(|a, b| b.0.cmp(&a.0));
-            self.hits = hits.into_iter().take(limit).map(|(_, f)| f.clone()).collect();
-            self.key = Some(key);
+    pub(crate) fn get(&mut self, files: &[String], generation: u64, query: &str, limit: usize) -> &[String] {
+        if self.generation != Some(generation) || self.lower.len() != files.len() {
+            self.lower = files.iter().map(|f| f.to_lowercase()).collect();
+            self.name_start = self.lower.iter().map(|f| f.rfind('/').map(|i| i + 1).unwrap_or(0)).collect();
+            self.generation = Some(generation);
+            self.last_query = None;
         }
+        let q: String = query.to_lowercase().chars().filter(|c| *c != ' ').collect();
+        if self.last_query.as_deref() == Some(q.as_str()) {
+            return &self.hits;
+        }
+        let narrowing = self.last_query.as_deref().is_some_and(|last| q.starts_with(last));
+        let pool: Vec<usize> = if narrowing {
+            std::mem::take(&mut self.candidates)
+        } else {
+            (0..files.len()).collect()
+        };
+        let mut scored: Vec<(i64, usize)> = pool
+            .into_iter()
+            .filter_map(|i| util::fuzzy_score_lower(&self.lower[i], self.name_start[i], &q).map(|s| (s, i)))
+            .collect();
+        self.candidates = scored.iter().map(|&(_, i)| i).collect();
+        self.candidates.sort_unstable();
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit, |a, b| b.0.cmp(&a.0));
+            scored.truncate(limit);
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        self.hits = scored.into_iter().map(|(_, i)| files[i].clone()).collect();
+        self.last_query = Some(q);
         &self.hits
     }
 }
@@ -143,6 +170,21 @@ struct QuickOpen {
     focus: bool,
 }
 
+/// Part of a background refresh. The file index is sent first so the tree and quick open
+/// work immediately; git status (which can be slow on a cold cache) follows.
+struct Snapshot {
+    root: PathBuf,
+    files: Option<(Vec<String>, TreeNode)>,
+    status: Option<GitState>,
+    done: bool,
+}
+
+struct GitState {
+    branch: String,
+    ahead_behind: Option<(u32, u32)>,
+    status: Vec<StatusEntry>,
+}
+
 struct SelectedCommit {
     commit: Commit,
     details: String,
@@ -150,6 +192,14 @@ struct SelectedCommit {
 }
 
 pub struct GlintApp {
+    ctx: egui::Context,
+    /// In-flight background refresh, and whether another one was requested meanwhile
+    /// (`Some(true)` = full refresh including the file index).
+    indexer: Option<mpsc::Receiver<Snapshot>>,
+    index_queued: Option<bool>,
+    /// Set when a folder was just opened: refresh git's stat cache before the first status.
+    fresh_open: bool,
+    search_rx: Option<mpsc::Receiver<Result<Vec<GrepHit>, String>>>,
     settings: Settings,
     root: Option<PathBuf>,
     repo: Option<Repo>,
@@ -199,6 +249,11 @@ impl GlintApp {
             .and_then(|s| eframe::get_value(s, "glint-settings"))
             .unwrap_or_default();
         let mut app = GlintApp {
+            ctx: cc.egui_ctx.clone(),
+            indexer: None,
+            index_queued: None,
+            fresh_open: false,
+            search_rx: None,
             settings,
             root: None,
             repo: None,
@@ -284,6 +339,17 @@ impl GlintApp {
         self.tabs.clear();
         self.active = 0;
         self.viewed.clear();
+        // Drop any refresh still running for the previous folder.
+        self.indexer = None;
+        self.index_queued = None;
+        self.fresh_open = true;
+        self.search_rx = None;
+        self.files.clear();
+        self.tree = TreeNode::default();
+        self.files_gen += 1;
+        self.status.clear();
+        self.status_map.clear();
+        self.commits.clear();
         self.selected_commit = None;
         self.cmp_files.clear();
         self.search_results.clear();
@@ -305,26 +371,110 @@ impl GlintApp {
     }
 
     fn refresh_all(&mut self) {
-        self.refresh_status();
-        self.refresh_files();
+        self.request_refresh(true);
         self.refresh_log();
     }
 
     fn refresh_files(&mut self) {
-        let Some(root) = &self.root else { return };
-        self.files = match &self.repo {
-            Some(r) => r.list_files().unwrap_or_default(),
-            None => walk_dir(root),
-        };
-        self.tree = TreeNode::build(&self.files);
-        self.files_gen += 1;
+        self.request_refresh(true);
     }
 
     fn refresh_status(&mut self) {
+        self.request_refresh(false);
+    }
+
+    /// Refresh git state (and the file index if `full`) on a background thread so the UI
+    /// never blocks, even on repositories with 100k files.
+    fn request_refresh(&mut self, full: bool) {
+        let Some(root) = self.root.clone() else { return };
+        if self.indexer.is_some() {
+            self.index_queued = Some(self.index_queued.unwrap_or(false) || full);
+            return;
+        }
+        let repo = self.repo.clone();
+        let ctx = self.ctx.clone();
+        let fresh_open = std::mem::take(&mut self.fresh_open);
+        let (tx, rx) = mpsc::channel();
+        self.indexer = Some(rx);
+        std::thread::spawn(move || {
+            let send = |files, status, done| {
+                let _ = tx.send(Snapshot { root: root.clone(), files, status, done });
+                ctx.request_repaint();
+            };
+            if full {
+                let files = match &repo {
+                    Some(r) => r.list_files().unwrap_or_default(),
+                    None => walk_dir(&root),
+                };
+                let tree = TreeNode::build(&files);
+                send(Some((files, tree)), None, repo.is_none());
+            }
+            if let Some(r) = &repo {
+                if fresh_open {
+                    // Cheap when the cache is current; saves seconds when it isn't (fresh clones).
+                    r.refresh_index();
+                }
+                let state = GitState {
+                    branch: r.current_branch(),
+                    ahead_behind: r.ahead_behind(),
+                    status: r.status().unwrap_or_default(),
+                };
+                send(None, Some(state), true);
+            } else if !full {
+                send(None, None, true);
+            }
+        });
+    }
+
+    fn is_indexing(&self) -> bool {
+        self.indexer.is_some()
+    }
+
+    fn poll_background(&mut self) {
+        while let Some(rx) = &self.indexer {
+            match rx.try_recv() {
+                Ok(snap) => {
+                    let done = snap.done;
+                    if self.root.as_ref() == Some(&snap.root) {
+                        self.apply_snapshot(snap);
+                    }
+                    if done {
+                        self.indexer = None;
+                        if let Some(full) = self.index_queued.take() {
+                            self.request_refresh(full);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => self.indexer = None,
+            }
+        }
+        if let Some(rx) = &self.search_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.search_rx = None;
+                    let ctx = self.ctx.clone();
+                    if let Some(v) = self.report(&ctx, r) {
+                        self.search_results = v;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.search_rx = None,
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, snap: Snapshot) {
+        if let Some((files, tree)) = snap.files {
+            self.files = files;
+            self.tree = tree;
+            self.files_gen += 1;
+        }
         let Some(repo) = self.repo.clone() else { return };
-        self.branch = repo.current_branch();
-        self.ahead_behind = repo.ahead_behind();
-        self.status = repo.status().unwrap_or_default();
+        let Some(state) = snap.status else { return };
+        self.branch = state.branch;
+        self.ahead_behind = state.ahead_behind;
+        self.status = state.status;
         self.status_map = self
             .status
             .iter()
@@ -608,10 +758,13 @@ impl GlintApp {
             self.search_results.clear();
             return;
         }
-        let r = repo.grep(&self.search_q, !self.search_case);
-        if let Some(v) = self.report(ctx, r) {
-            self.search_results = v;
-        }
+        let (q, ignore_case, ctx2) = (self.search_q.clone(), !self.search_case, ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.search_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(repo.grep(&q, ignore_case));
+            ctx2.request_repaint();
+        });
     }
 
     fn git_action(&mut self, ctx: &egui::Context, r: Result<(), String>) {
@@ -661,7 +814,7 @@ fn same_diff(a: &git::FileDiff, b: &git::FileDiff) -> bool {
 }
 
 /// File listing for folders that aren't git repositories.
-fn walk_dir(root: &Path) -> Vec<String> {
+pub(crate) fn walk_dir(root: &Path) -> Vec<String> {
     const SKIP: &[&str] = &["node_modules", "target", ".git", "dist", "build", "__pycache__", ".venv"];
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -931,6 +1084,12 @@ impl GlintApp {
             if let Some(root) = &self.root {
                 ui.label(RichText::new(root.display().to_string()).weak());
             }
+            if self.is_indexing() {
+                ui.spinner();
+                ui.label(RichText::new("Indexing…").weak());
+            } else if self.root.is_some() {
+                ui.label(RichText::new(format!("{} files", self.files.len())).weak());
+            }
             if self.repo.is_some() {
                 ui.separator();
                 ui.label(format!("{} {}", egui::special_emojis::GIT, self.branch));
@@ -993,6 +1152,12 @@ impl GlintApp {
 
     fn files_panel(&mut self, ui: &mut Ui, pal: &Palette) {
         ui.add(egui::TextEdit::singleline(&mut self.file_filter).hint_text("Filter files…").desired_width(f32::INFINITY));
+        if self.files.is_empty() && self.is_indexing() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Indexing files…");
+            });
+        }
         let mut open: Option<String> = None;
         ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             if self.file_filter.trim().is_empty() {
@@ -1085,7 +1250,14 @@ impl GlintApp {
         });
         if self.status.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new("Working tree clean.").weak());
+            if self.is_indexing() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Checking git status…").weak());
+                });
+            } else {
+                ui.label(RichText::new("Working tree clean.").weak());
+            }
             return;
         }
 
@@ -1360,8 +1532,15 @@ impl GlintApp {
             self.run_search(&ctx);
         }
         ui.separator();
-        if !self.search_results.is_empty() {
-            ui.label(RichText::new(format!("{} matches", self.search_results.len())).weak());
+        if self.search_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching…");
+            });
+        } else if !self.search_results.is_empty() {
+            let shown = self.search_results.len().min(3000);
+            let more = if shown < self.search_results.len() { format!(" (showing first {shown})") } else { String::new() };
+            ui.label(RichText::new(format!("{} matches{more}", self.search_results.len())).weak());
         }
         let mut open = None;
         ScrollArea::both().auto_shrink(false).show(ui, |ui| {
@@ -1791,13 +1970,13 @@ impl GlintApp {
 impl eframe::App for GlintApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_background();
         ctx.set_theme(if self.settings.dark { egui::Theme::Dark } else { egui::Theme::Light });
 
         // Refresh git state when the window regains focus (e.g. after using a terminal).
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.was_focused && self.repo.is_some() {
-            self.refresh_status();
-            self.refresh_files();
+            self.request_refresh(true);
         }
         self.was_focused = focused;
 

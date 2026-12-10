@@ -1,0 +1,91 @@
+%YAML 1.2
+---
+# Laravel Blade templates. Written for Glint (MIT, see LICENSE in the repository root).
+#
+# Only real Blade directives are highlighted, so Vue/Alpine attributes such as
+# @click="..." inside Blade templates stay HTML attributes.
+name: Blade
+file_extensions:
+  - blade.php
+  - blade
+scope: text.html.blade
+
+variables:
+  directive: '(?:livewireScriptConfig|viteReactRefresh|includeIsolated|livewireScripts|componentFirst|endPrependOnce|livewireStyles|sectionMissing|endproduction|includeUnless|endcomponent|includeFirst|endPushOnce|endfragment|endteleport|includeWhen|inertiaHead|prependOnce|elsecanany|elsecannot|endcontext|endforeach|endforelse|endpersist|endprepend|endsection|endsession|hasSection|production|component|endPushIf|endassets|endcanany|endcannot|endscript|endswitch|endunless|includeIf|overwrite|continue|disabled|endempty|enderror|endguest|endisset|endwhile|entangle|fragment|livewire|pushOnce|readonly|required|selected|teleport|checked|context|default|elsecan|endauth|endlang|endonce|endpush|endslot|endvolt|extends|foreach|forelse|include|inertia|persist|prepend|section|session|append|assets|canany|cannot|choice|elseif|endcan|endenv|endfor|inject|method|parent|pushIf|routes|script|switch|unless|aware|break|class|empty|endif|error|guest|isset|props|stack|style|while|yield|auth|case|csrf|dump|each|else|json|lang|once|push|show|slot|stop|this|vite|volt|can|env|for|use|dd|if|js)'
+
+contexts:
+  main:
+    - match: ''
+      push: scope:text.html.basic
+      with_prototype:
+        - include: blade
+
+  blade:
+    # {{-- comment --}}
+    - match: '\{\{--'
+      scope: punctuation.definition.comment.begin.blade
+      push:
+        - meta_include_prototype: false
+        - meta_scope: comment.block.blade
+        - match: '--\}\}'
+          scope: punctuation.definition.comment.end.blade
+          pop: true
+    # @{{ escaped }} is output literally (common with Vue templates)
+    - match: '@\{\{.*?\}\}'
+      scope: string.unquoted.verbatim.blade
+    # {!! raw echo !!}
+    - match: '\{!!'
+      scope: punctuation.section.embedded.begin.php
+      push:
+        - meta_scope: meta.embedded.echo.blade
+        - match: '!!\}'
+          scope: punctuation.section.embedded.end.php
+          pop: true
+        - include: 'scope:source.php'
+    # {{ echo }}
+    - match: '\{\{'
+      scope: punctuation.section.embedded.begin.php
+      push:
+        - meta_scope: meta.embedded.echo.blade
+        - match: '\}\}'
+          scope: punctuation.section.embedded.end.php
+          pop: true
+        - include: 'scope:source.php'
+    # @php ... @endphp
+    - match: '(?<![\w@])(@)(php)\b(?!\s*\()'
+      captures:
+        0: keyword.control.blade
+      push:
+        - meta_content_scope: source.php.embedded.blade
+        - match: '(@)(endphp)\b'
+          scope: keyword.control.blade
+          pop: true
+        - include: 'scope:source.php'
+    # @verbatim ... @endverbatim
+    - match: '(?<![\w@])(@)(verbatim)\b'
+      scope: keyword.control.blade
+      push:
+        - meta_include_prototype: false
+        - meta_content_scope: string.unquoted.verbatim.blade
+        - match: '(@)(endverbatim)\b'
+          scope: keyword.control.blade
+          pop: true
+    # @directive(args)
+    - match: '(?<![\w@])(@)({{directive}}|php)(?=\s*\()'
+      scope: keyword.control.blade
+      push: directive-args
+    # @directive
+    - match: '(?<![\w@])(@)({{directive}})\b'
+      scope: keyword.control.blade
+
+  directive-args:
+    - match: '\s*(\()'
+      captures:
+        1: punctuation.section.group.begin.blade
+      set:
+        - meta_scope: meta.directive.arguments.blade
+        - meta_content_scope: source.php.embedded.blade
+        - match: '\)'
+          scope: punctuation.section.group.end.blade
+          pop: true
+        - include: 'scope:source.php'

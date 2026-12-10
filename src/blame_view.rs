@@ -15,6 +15,7 @@ pub struct BlameTab {
     /// Whole-file highlighting split per line, keyed by (dark theme, font size).
     hl_key: Option<(bool, u32)>,
     hl: Vec<egui::text::LayoutJob>,
+    pending_hl: Option<std::sync::mpsc::Receiver<Vec<Vec<egui::text::LayoutJob>>>>,
 }
 
 pub enum BlameAction {
@@ -45,6 +46,7 @@ impl BlameTab {
         BlameTab {
             hl_key: None,
             hl: Vec::new(),
+            pending_hl: None,
             blocks,
             lang: util::language_for(&rel),
             rel,
@@ -82,10 +84,22 @@ impl BlameTab {
         let total_w = info_w + num_w + (max_chars as f32 + 2.0) * char_w;
         let style = ui.style().clone();
         let key = (theme.is_dark(), font.size.to_bits());
+        if let Some(rx) = &self.pending_hl {
+            if let Ok(mut v) = rx.try_recv() {
+                self.hl = v.pop().unwrap_or_default();
+                self.pending_hl = None;
+            }
+        }
         if self.hl_key != Some(key) {
             self.hl_key = Some(key);
+            self.hl.clear();
             let text: Vec<&str> = self.lines.iter().map(|l| l.text.as_str()).collect();
-            self.hl = crate::syntax::Highlighter::lines(&text.join("\n"), &self.lang, font, theme.is_dark());
+            let text = text.join("\n");
+            if self.lines.len() > crate::syntax::SYNC_LINE_LIMIT {
+                self.pending_hl = Some(crate::syntax::spawn_lines(&ctx, vec![Some(text)], self.lang.clone(), font.clone(), theme.is_dark()));
+            } else {
+                self.hl = crate::syntax::Highlighter::lines(&text, &self.lang, font, theme.is_dark());
+            }
         }
         let mut scroll = ScrollArea::both().id_salt(("blame", &self.rel, &self.rev)).auto_shrink(false);
         if let Some(l) = self.goto_line.take() {

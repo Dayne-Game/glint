@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bench;
 mod blame_view;
 mod diff_view;
 mod editor;
@@ -14,7 +15,12 @@ use std::path::PathBuf;
 fn main() -> eframe::Result<()> {
     let arg = std::env::args().nth(1);
     if matches!(arg.as_deref(), Some("-h" | "--help")) {
-        println!("glint [FOLDER]\n\nA lightweight, git-aware code editor for reviewing code.");
+        println!("glint [FOLDER]\nglint --bench [FOLDER]   time indexing/refresh/search on a repository\n\nA lightweight, git-aware code editor for reviewing code.");
+        return Ok(());
+    }
+    if arg.as_deref() == Some("--bench") {
+        let path = std::env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        bench::run(&path);
         return Ok(());
     }
     if matches!(arg.as_deref(), Some("-V" | "--version")) {

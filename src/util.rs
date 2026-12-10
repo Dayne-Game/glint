@@ -80,6 +80,9 @@ pub fn language_for(path: &str) -> String {
         "CMakeLists.txt" => return "cmake".into(),
         _ => {}
     }
+    if name.ends_with(".blade.php") {
+        return "blade".into();
+    }
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     match ext {
         "mts" | "cts" => "ts".into(),
@@ -171,42 +174,36 @@ pub fn apply_background(job: &mut LayoutJob, range: Range<usize>, color: Color32
 
 /// Simple fuzzy matcher for quick-open: all query chars must appear in order.
 /// Higher score is better; bonus for matches in the file name and consecutive runs.
+#[cfg(test)]
 pub fn fuzzy_score(path: &str, query: &str) -> Option<i64> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    let p: Vec<char> = path.to_lowercase().chars().collect();
-    let name_start = path.rfind('/').map(|i| path[..=i].chars().count()).unwrap_or(0);
+    let lower = path.to_lowercase();
+    let name_start = lower.rfind('/').map(|i| i + 1).unwrap_or(0);
+    fuzzy_score_lower(&lower, name_start, &query.to_lowercase())
+}
+
+/// Fast path: `path` and `query` already lowercased; works on bytes (paths are nearly always ASCII).
+pub fn fuzzy_score_lower(path: &str, name_start: usize, query: &str) -> Option<i64> {
+    let p = path.as_bytes();
     let mut score = 0i64;
     let mut pi = 0;
-    let mut last = None;
-    for qc in query.to_lowercase().chars() {
-        if qc == ' ' {
+    let mut last: Option<usize> = None;
+    for &qc in query.as_bytes() {
+        if qc == b' ' {
             continue;
         }
-        let mut found = false;
-        while pi < p.len() {
-            if p[pi] == qc {
-                score += 1;
-                if pi >= name_start {
-                    score += 3;
-                }
-                if last.map(|l: usize| l + 1 == pi).unwrap_or(false) {
-                    score += 5;
-                }
-                if pi == 0 || matches!(p[pi - 1], '/' | '_' | '-' | '.') {
-                    score += 4;
-                }
-                last = Some(pi);
-                pi += 1;
-                found = true;
-                break;
-            }
-            pi += 1;
+        let found = p[pi..].iter().position(|&c| c == qc)? + pi;
+        score += 1;
+        if found >= name_start {
+            score += 3;
         }
-        if !found {
-            return None;
+        if last.is_some_and(|l| l + 1 == found) {
+            score += 5;
         }
+        if found == 0 || matches!(p[found - 1], b'/' | b'_' | b'-' | b'.') {
+            score += 4;
+        }
+        last = Some(found);
+        pi = found + 1;
     }
     Some(score * 100 - p.len() as i64)
 }
@@ -234,5 +231,7 @@ mod tests {
     fn langs() {
         assert_eq!(language_for("a/b/c.rs"), "rs");
         assert_eq!(language_for("Makefile"), "Makefile");
+        assert_eq!(language_for("resources/views/users/index.blade.php"), "blade");
+        assert_eq!(language_for("app/Models/User.php"), "php");
     }
 }
