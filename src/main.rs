@@ -6,6 +6,7 @@ mod diff_view;
 mod editor;
 mod git;
 mod review;
+mod syntax;
 mod util;
 
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ fn main() -> eframe::Result<()> {
         git::Repo::discover(&cwd).map(|r| r.root)
     });
 
+    syntax::warm_up();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Glint")

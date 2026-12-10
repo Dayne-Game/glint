@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 /// Files bigger than this are shown without syntax highlighting.
-const HIGHLIGHT_LIMIT: usize = 512 * 1024;
+const HIGHLIGHT_LIMIT: usize = 256 * 1024;
 
 pub struct EditorTab {
     pub abs: PathBuf,
@@ -30,6 +30,7 @@ pub struct EditorTab {
     pub goto_line: Option<usize>,
     flash_line: Option<usize>,
     pub cursor_line: usize,
+    highlighter: crate::syntax::Highlighter,
 }
 
 pub enum EditorAction {
@@ -59,6 +60,7 @@ impl EditorTab {
             goto_line: None,
             flash_line: None,
             cursor_line: 1,
+            highlighter: Default::default(),
         }
     }
 
@@ -66,7 +68,7 @@ impl EditorTab {
         let name = util::file_name(&self.rel);
         match &self.rev {
             Some(r) => format!("{name} @ {}", util::short_rev(r)),
-            None if self.dirty => format!("● {name}"),
+            None if self.dirty => format!("* {name}"),
             None => name.to_string(),
         }
     }
@@ -235,23 +237,15 @@ impl EditorTab {
         } else {
             self.lang.clone()
         };
-        let font_c = font.clone();
+        let readonly = self.readonly();
+        let dark = theme.is_dark();
+        let highlighter = &mut self.highlighter;
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| {
-            let mut job = if lang.is_empty() {
-                egui::text::LayoutJob::simple(
-                    buf.as_str().to_string(),
-                    font_c.clone(),
-                    ui.visuals().text_color(),
-                    f32::INFINITY,
-                )
-            } else {
-                egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), theme, buf.as_str(), &lang)
-            };
+            let mut job = highlighter.job(buf.as_str(), &lang, font, dark, ui.visuals().text_color());
             job.wrap.max_width = f32::INFINITY;
             ui.ctx().fonts_mut(|f| f.layout_job(job))
         };
 
-        let readonly = self.readonly();
         let goto = self.goto_line.take();
         if goto.is_some() {
             self.flash_line = goto;

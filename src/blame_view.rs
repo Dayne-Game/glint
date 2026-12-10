@@ -12,6 +12,9 @@ pub struct BlameTab {
     /// Index of the commit block each line belongs to (for alternate shading).
     blocks: Vec<usize>,
     pub goto_line: Option<usize>,
+    /// Whole-file highlighting split per line, keyed by (dark theme, font size).
+    hl_key: Option<(bool, u32)>,
+    hl: Vec<egui::text::LayoutJob>,
 }
 
 pub enum BlameAction {
@@ -40,6 +43,8 @@ impl BlameTab {
             blocks.push(b);
         }
         BlameTab {
+            hl_key: None,
+            hl: Vec::new(),
             blocks,
             lang: util::language_for(&rel),
             rel,
@@ -76,6 +81,12 @@ impl BlameTab {
         let max_chars = self.lines.iter().map(|l| l.text.chars().count()).max().unwrap_or(0);
         let total_w = info_w + num_w + (max_chars as f32 + 2.0) * char_w;
         let style = ui.style().clone();
+        let key = (theme.is_dark(), font.size.to_bits());
+        if self.hl_key != Some(key) {
+            self.hl_key = Some(key);
+            let text: Vec<&str> = self.lines.iter().map(|l| l.text.as_str()).collect();
+            self.hl = crate::syntax::Highlighter::lines(&text.join("\n"), &self.lang, font, theme.is_dark());
+        }
         let mut scroll = ScrollArea::both().id_salt(("blame", &self.rel, &self.rev)).auto_shrink(false);
         if let Some(l) = self.goto_line.take() {
             scroll = scroll.vertical_scroll_offset((l.saturating_sub(10)) as f32 * row_h);
@@ -114,7 +125,10 @@ impl BlameTab {
                         font.clone(),
                         weak,
                     );
-                    let mut job = egui_extras::syntax_highlighting::highlight(&ctx, &style, theme, &l.text, &self.lang);
+                    let mut job = match self.hl.get(i).filter(|j| j.text == l.text) {
+                        Some(j) => j.clone(),
+                        None => crate::syntax::highlight(&ctx, &style, theme, &l.text, &self.lang),
+                    };
                     job.wrap.max_width = f32::INFINITY;
                     let g = ctx.fonts_mut(|f| f.layout_job(job));
                     let y = rect.min.y + (row_h - g.size().y) / 2.0;

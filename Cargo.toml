@@ -9,9 +9,18 @@ license = "MIT"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "0.38", features = ["syntect"] }
+# "regex-onig" overrides the pure-Rust regex engine egui_extras selects: several times faster.
+syntect = { version = "5.3", default-features = false, features = ["default-fancy", "regex-onig"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[build-dependencies]
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+
+# The build script parses all grammars; keep it fast in debug builds too.
+[profile.dev.build-override]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

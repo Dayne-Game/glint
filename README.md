@@ -28,6 +28,20 @@ with a simple editor for the edits you make while reviewing.
 - Quick open (`Ctrl+P`) with fuzzy matching, and repository search (`Ctrl+Shift+F`, uses `git grep`).
 - Reloads files and git state automatically when the window regains focus.
 
+**Languages**: syntect's built-in grammars (PHP, JavaScript, HTML, CSS, JSON, SQL, Markdown, YAML,
+Python, Rust, Go and more) plus bundled **Vue single-file components, TypeScript/TSX, SCSS and Sass**
+(see `assets/syntaxes/`). Inside `.vue` files, `<script lang="ts">` and `<style lang="scss">` blocks
+are highlighted with the right grammar. Diffs and blame highlight the whole file first and then show
+individual lines, so a changed line inside `<script>` or `<?php … ?>` is coloured correctly even out
+of context. The editor highlights incrementally: a keystroke in a 1,500-line Vue file takes about 7 ms.
+
+**Files and search**: there's no background indexer. The file list is `git ls-files` (tracked plus
+untracked, minus anything gitignored, so `vendor/` and `node_modules/` are skipped). It's loaded when
+a folder opens and refreshed on `F5` or when the window regains focus. Quick open fuzzy-matches that
+in-memory list. Repository search runs `git grep` on demand. There's no symbol index, so there's no
+go-to-definition. Folders that aren't git repos are walked directly, skipping `node_modules`,
+`target`, `dist`, `build` and dotfiles.
+
 Glint runs your installed `git` instead of linking libgit2. Diffs, rename detection,
 `.gitattributes`, hooks and config therefore behave exactly as they do in your terminal.
 
@@ -93,7 +107,9 @@ Layout:
 | `src/editor.rs` | Editor tab: highlighting, gutter, find |
 | `src/blame_view.rs` | Blame tab |
 | `src/review.rs` | Review comments, persistence, Markdown export |
+| `src/syntax.rs` | Grammar loading, incremental highlighter, per-line highlighting for diffs |
 | `src/util.rs` | Colours, language detection, fuzzy matching, intra-line diff |
+| `build.rs` | Precompiles all grammars into a binary dump (loading takes 8 ms instead of 1.7 s) |
 
 Settings (theme, split/unified, font size, recent folders) are saved by eframe in the platform's
 app-data directory.

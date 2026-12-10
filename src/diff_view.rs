@@ -1,7 +1,8 @@
 //! Diff tab: unified or side-by-side, syntax highlighted, with intra-line change
 //! highlighting, hunk navigation and inline review comments.
 
-use crate::git::{DiffSpec, FileDiff, LineKind};
+use crate::git::{DiffLine, DiffSpec, FileDiff, LineKind};
+use crate::syntax;
 use crate::review::{Review, Side};
 use crate::util::{self, Palette};
 use eframe::egui::{
@@ -11,6 +12,7 @@ use egui_extras::syntax_highlighting::CodeTheme;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use egui::text::LayoutJob;
 
 #[derive(Clone, Copy)]
 enum URow {
@@ -40,7 +42,17 @@ pub struct DiffTab {
     pub preview: bool,
     scroll_to_row: Option<usize>,
     offset: f32,
+    /// Full old/new file contents, used to highlight lines with their surrounding context.
+    old_src: Option<String>,
+    new_src: Option<String>,
+    /// Per-line highlighted jobs for old/new, keyed by (dark theme, font size).
+    hl_key: Option<(bool, u32)>,
+    old_hl: Vec<LayoutJob>,
+    new_hl: Vec<LayoutJob>,
 }
+
+/// Files larger than this are highlighted line by line instead of as a whole.
+const CONTEXT_HIGHLIGHT_LIMIT: usize = 256 * 1024;
 
 pub struct DiffSettings {
     pub split: bool,
@@ -75,6 +87,11 @@ impl DiffTab {
             preview: true,
             scroll_to_row: None,
             offset: 0.0,
+            old_src: None,
+            new_src: None,
+            hl_key: None,
+            old_hl: Vec::new(),
+            new_hl: Vec::new(),
         };
         t.set_result(result);
         t
@@ -100,6 +117,41 @@ impl DiffTab {
 
     pub fn title(&self) -> String {
         format!("Δ {}", util::file_name(self.spec.path()))
+    }
+
+    /// Provide the full old/new file contents so lines are highlighted in context
+    /// (essential for Vue single-file components and PHP mixed with HTML).
+    pub fn set_sources(&mut self, (old, new): (Option<String>, Option<String>)) {
+        let prep = |s: String| {
+            (s.len() <= CONTEXT_HIGHLIGHT_LIMIT).then(|| util::expand_tabs(&s.replace("\r\n", "\n")))
+        };
+        self.old_src = old.and_then(prep);
+        self.new_src = new.and_then(prep);
+        self.hl_key = None;
+    }
+
+    fn ensure_highlighted(&mut self, theme: &CodeTheme, font: &FontId) {
+        let key = (theme.is_dark(), font.size.to_bits());
+        if self.hl_key == Some(key) {
+            return;
+        }
+        self.hl_key = Some(key);
+        let run = |src: &Option<String>| match src {
+            Some(s) if !self.lang.is_empty() => syntax::Highlighter::lines(s, &self.lang, font, theme.is_dark()),
+            _ => Vec::new(),
+        };
+        self.old_hl = run(&self.old_src);
+        self.new_hl = run(&self.new_src);
+    }
+
+    /// The context-highlighted job for a diff line, if available and still matching.
+    fn pre_job(&self, line: &DiffLine) -> Option<&LayoutJob> {
+        let (list, no) = match line.kind {
+            LineKind::Removed => (&self.old_hl, line.old_no?),
+            LineKind::Added | LineKind::Context => (&self.new_hl, line.new_no?),
+            LineKind::Meta => return None,
+        };
+        list.get((no as usize).checked_sub(1)?).filter(|j| j.text == line.text)
     }
 
     fn build_rows(&mut self) {
@@ -299,6 +351,7 @@ impl DiffTab {
         }
 
         // --- body -------------------------------------------------------------
+        self.ensure_highlighted(theme, font);
         let char_w = ctx.fonts_mut(|f| f.glyph_width(font, '0'));
         let max_no = self
             .diff
@@ -382,6 +435,7 @@ impl DiffTab {
                                         &nos,
                                         line.kind,
                                         &line.text,
+                                        self.pre_job(line),
                                         self.inline.get(&(hi, li)).cloned(),
                                         has_c,
                                         hovered,
@@ -418,6 +472,7 @@ impl DiffTab {
                                     &[line.old_no, line.new_no],
                                     line.kind,
                                     &line.text,
+                                    self.pre_job(line),
                                     self.inline.get(&(hi, li)).cloned(),
                                     has_c,
                                     resp.hovered(),
@@ -464,6 +519,7 @@ impl RowPainter<'_> {
         numbers: &[Option<u32>],
         kind: LineKind,
         text: &str,
+        pre: Option<&LayoutJob>,
         inline: Option<Range<usize>>,
         has_comment: bool,
         hovered: bool,
@@ -506,10 +562,12 @@ impl RowPainter<'_> {
             painter.text(pos2(x, cy), Align2::LEFT_CENTER, text, self.font.clone(), weak);
             return;
         }
-        let mut job = if self.lang.is_empty() {
+        let mut job = if let Some(p) = pre {
+            p.clone()
+        } else if self.lang.is_empty() {
             egui::text::LayoutJob::simple_singleline(text.to_string(), self.font.clone(), self.style.visuals.text_color())
         } else {
-            egui_extras::syntax_highlighting::highlight(self.ctx, &self.style, self.theme, text, self.lang)
+            syntax::highlight(self.ctx, &self.style, self.theme, text, self.lang)
         };
         if let Some(r) = inline {
             util::apply_background(&mut job, r, inline_c);

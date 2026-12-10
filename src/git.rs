@@ -505,6 +505,35 @@ impl Repo {
         Ok(parse_blame(&out))
     }
 
+    pub fn merge_base(&self, a: &str, b: &str) -> Option<String> {
+        self.git(&["merge-base", a, b]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    /// Full contents of the old and new side of a diff (None when a side doesn't exist,
+    /// e.g. added/deleted files). Used for context-aware syntax highlighting.
+    pub fn file_versions(&self, spec: &DiffSpec) -> (Option<String>, Option<String>) {
+        let show = |rev: &str, path: &str| self.show_file(rev, path).ok();
+        let work = |path: &str| std::fs::read_to_string(self.root.join(path)).ok();
+        match spec {
+            // An empty rev means the index (`git show :path`).
+            DiffSpec::Unstaged { path } => (show("", path), work(path)),
+            DiffSpec::Staged { path } => (show("HEAD", path), show("", path)),
+            DiffSpec::Untracked { path } => (None, work(path)),
+            DiffSpec::Commit { sha, path, old_path } => (
+                show(&format!("{sha}^"), old_path.as_deref().unwrap_or(path)),
+                show(sha, path),
+            ),
+            DiffSpec::Range { base, head, path, old_path } => {
+                let tip = if head == WORKTREE { "HEAD" } else { head.as_str() };
+                let old = self
+                    .merge_base(base, tip)
+                    .and_then(|mb| show(&mb, old_path.as_deref().unwrap_or(path)));
+                let new = if head == WORKTREE { work(path) } else { show(head, path) };
+                (old, new)
+            }
+        }
+    }
+
     pub fn show_file(&self, rev: &str, path: &str) -> GitResult<String> {
         self.git(&["show", &format!("{rev}:{path}")])
     }

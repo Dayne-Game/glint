@@ -82,12 +82,12 @@ pub fn language_for(path: &str) -> String {
     }
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     match ext {
-        "tsx" | "mts" | "cts" => "ts".into(), // closest bundled grammar
+        "mts" | "cts" => "ts".into(),
         "jsx" | "mjs" | "cjs" => "js".into(),
         "yml" => "yaml".into(),
         "h" | "hpp" | "hh" => "cpp".into(),
         "kt" | "kts" => "java".into(),
-        "svelte" | "vue" => "html".into(),
+        "svelte" => "html".into(),
         "zsh" | "bash" | "env" => "sh".into(),
         e => e.to_string(),
     }

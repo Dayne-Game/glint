@@ -114,6 +114,29 @@ enum Confirm {
     Quit,
 }
 
+/// Fuzzy-match results, recomputed only when the query or the file list changes.
+#[derive(Default)]
+struct FuzzyCache {
+    key: Option<(String, u64)>,
+    hits: Vec<String>,
+}
+
+impl FuzzyCache {
+    fn get(&mut self, files: &[String], generation: u64, query: &str, limit: usize) -> &[String] {
+        let key = (query.to_string(), generation);
+        if self.key.as_ref() != Some(&key) {
+            let mut hits: Vec<(i64, &String)> = files
+                .iter()
+                .filter_map(|f| util::fuzzy_score(f, query).map(|s| (s, f)))
+                .collect();
+            hits.sort_by(|a, b| b.0.cmp(&a.0));
+            self.hits = hits.into_iter().take(limit).map(|(_, f)| f.clone()).collect();
+            self.key = Some(key);
+        }
+        &self.hits
+    }
+}
+
 struct QuickOpen {
     query: String,
     selected: usize,
@@ -133,6 +156,10 @@ pub struct GlintApp {
     branch: String,
     ahead_behind: Option<(u32, u32)>,
     files: Vec<String>,
+    /// Bumped whenever `files` is reloaded, to invalidate fuzzy caches.
+    files_gen: u64,
+    filter_cache: FuzzyCache,
+    quick_cache: FuzzyCache,
     tree: TreeNode,
     file_filter: String,
     status: Vec<StatusEntry>,
@@ -178,6 +205,9 @@ impl GlintApp {
             branch: String::new(),
             ahead_behind: None,
             files: Vec::new(),
+            files_gen: 0,
+            filter_cache: FuzzyCache::default(),
+            quick_cache: FuzzyCache::default(),
             tree: TreeNode::default(),
             file_filter: String::new(),
             status: Vec::new(),
@@ -287,6 +317,7 @@ impl GlintApp {
             None => walk_dir(root),
         };
         self.tree = TreeNode::build(&self.files);
+        self.files_gen += 1;
     }
 
     fn refresh_status(&mut self) {
@@ -329,6 +360,7 @@ impl GlintApp {
                         if let Ok(nd) = repo.diff(&d.spec, ignore_ws, context) {
                             if !same_diff(&nd, &d.diff) {
                                 d.set_result(Ok(nd));
+                                d.set_sources(repo.file_versions(&d.spec));
                             }
                         }
                     }
@@ -441,7 +473,9 @@ impl GlintApp {
             return;
         }
         let result = repo.diff(&spec, self.settings.ignore_ws, self.settings.context);
+        let sources = repo.file_versions(&spec);
         let mut tab = DiffTab::new(spec, result);
+        tab.set_sources(sources);
         tab.nav = nav;
         tab.nav_idx = nav_idx;
         let preview = self
@@ -462,6 +496,7 @@ impl GlintApp {
         let (ws, ctxl) = (self.settings.ignore_ws, self.settings.context);
         if let Some(Tab::Diff(d)) = self.tabs.get_mut(self.active) {
             d.set_result(repo.diff(&d.spec, ws, ctxl));
+            d.set_sources(repo.file_versions(&d.spec));
         }
     }
 
@@ -479,6 +514,7 @@ impl GlintApp {
             d.spec = spec.clone();
             d.nav_idx = idx as usize;
             d.set_result(repo.diff(&spec, self.settings.ignore_ws, self.settings.context));
+            d.set_sources(repo.file_versions(&spec));
             let _ = nav;
         }
     }
@@ -982,13 +1018,8 @@ impl GlintApp {
                 node_ui(ui, &self.tree, "", &self.status_map, pal, &mut open);
             } else {
                 let q = self.file_filter.trim().to_string();
-                let mut hits: Vec<(i64, &String)> = self
-                    .files
-                    .iter()
-                    .filter_map(|f| util::fuzzy_score(f, &q).map(|s| (s, f)))
-                    .collect();
-                hits.sort_by(|a, b| b.0.cmp(&a.0));
-                for (_, f) in hits.into_iter().take(300) {
+                let hits = self.filter_cache.get(&self.files, self.files_gen, &q, 300);
+                for f in hits {
                     if ui.add(egui::Button::selectable(false, RichText::new(f.as_str()).monospace())).clicked() {
                         open = Some(f.clone());
                     }
@@ -1590,13 +1621,7 @@ impl GlintApp {
                 if r.changed() {
                     q.selected = 0;
                 }
-                let mut hits: Vec<(i64, &String)> = self
-                    .files
-                    .iter()
-                    .filter_map(|f| util::fuzzy_score(f, &q.query).map(|s| (s, f)))
-                    .collect();
-                hits.sort_by(|a, b| b.0.cmp(&a.0));
-                hits.truncate(40);
+                let hits = self.quick_cache.get(&self.files, self.files_gen, &q.query, 40);
                 let (down, up, enter, esc) = ui.input_mut(|i| {
                     (
                         i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -1612,19 +1637,19 @@ impl GlintApp {
                     q.selected -= 1;
                 }
                 ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for (i, (_, f)) in hits.iter().enumerate() {
+                    for (i, f) in hits.iter().enumerate() {
                         let resp = ui.add(egui::Button::selectable(i == q.selected, RichText::new(f.as_str()).monospace()));
                         if i == q.selected && (up || down) {
                             resp.scroll_to_me(None);
                         }
                         if resp.clicked() {
-                            open_file = Some((*f).clone());
+                            open_file = Some(f.clone());
                         }
                     }
                 });
                 if enter {
-                    if let Some((_, f)) = hits.get(q.selected) {
-                        open_file = Some((*f).clone());
+                    if let Some(f) = hits.get(q.selected) {
+                        open_file = Some(f.clone());
                     }
                 }
                 if esc {
