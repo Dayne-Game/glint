@@ -1,0 +1,20 @@
+[package]
+name = "glint"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight, git-aware code editor built for reviewing code"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.38", features = ["syntect"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
